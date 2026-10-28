@@ -9,8 +9,13 @@
 #    与卷权限，收益为零、风险为正。
 # 3. 本镜像只含 Python 应用（FastAPI + Streamlit），data/logs 通过 compose 卷挂载。
 #
-# 多阶段构建：build-essential 只进 builder 层——若某个依赖没有预编译 wheel，
-# 编译发生在构建期；运行镜像保持 slim，不背编译器与源码。
+# 多阶段构建：依赖装在独立 venv，运行镜像只拷 venv + 代码。
+#
+# 为什么不再安装 build-essential（2026-10-28 实测调整）：
+# 本项目的 Python 依赖（chromadb/onnxruntime/tokenizers/pymupdf/bcrypt/cryptography…）
+# 在 linux-x86_64 上都有预编译 wheel，首次构建全程没有触发编译；而 Docker 缓存
+# 被清理后，apt 从 deb.debian.org 下载 82MB 编译器依赖耗时以十分钟计，成为构建瓶颈。
+# 若未来引入必须编译的依赖，再加回 apt 段（并优先配置国内 apt 源）。
 # ---------------------------------------------------------------------------
 FROM python:3.11-slim AS builder
 
@@ -18,15 +23,14 @@ FROM python:3.11-slim AS builder
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# 部分科学计算依赖在无 wheel 时需要 gcc（有 wheel 时这些包不会被用到）
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential \
-    && rm -rf /var/lib/apt/lists/*
-
 # 依赖装进独立 venv：运行阶段整目录拷走，不重复解析依赖
 RUN python -m venv /opt/venv
 COPY requirements.txt /tmp/requirements.txt
-RUN /opt/venv/bin/pip install -r /tmp/requirements.txt
+
+# 构建期默认走清华 PyPI 镜像（国内网络直连 pypi.org 实测极慢）；
+# 需要官方源时：docker compose build --build-arg PIP_INDEX_URL=https://pypi.org/simple
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN /opt/venv/bin/pip install -i ${PIP_INDEX_URL} -r /tmp/requirements.txt
 
 
 FROM python:3.11-slim AS runtime
