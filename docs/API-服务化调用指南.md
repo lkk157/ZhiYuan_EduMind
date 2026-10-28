@@ -49,6 +49,8 @@ curl -X DELETE http://127.0.0.1:8000/api-keys/1 -H "Authorization: Bearer <JWT>"
 | POST | `/v1/kb/groups` | 建分组 `{"name": "..."}`（同名 409） |
 | GET | `/v1/kb/groups/{gid}/documents` | 文档列表（状态/页数/切块数） |
 | POST | `/v1/kb/groups/{gid}/documents` | 批量上传（multipart，字段名 `file`，单批 ≤5 个/≤200MB；支持 PDF/Word/PPT/图片） |
+| DELETE | `/v1/kb/groups/{gid}/documents/{did}` | 按文档 id 永久删除（软删同步） |
+| DELETE | `/v1/kb/groups/{gid}/documents?file_name=...` | 按文件名永久删除 |
 | POST | `/v1/rag/retrieve` | 纯检索（不生成） |
 | POST | `/v1/rag/ask` | 同步问答 |
 | POST | `/v1/rag/ask/stream` | SSE 流式问答 |
@@ -114,6 +116,36 @@ curl -N -X POST http://127.0.0.1:8000/v1/rag/ask/stream \
 | `done` | `answer/sources/hit/intent/scope_note` | 终局结果（与同步问答一致） |
 | `error` | `message` | 流内失败（含排队超时）——收到后不要再等 `done` |
 
+### 3.4 删除文档（永久删除，不可恢复）
+
+**软删除同步约定**：知源的知识库是派生索引——调用方在自己的系统里软删/下架文件时，**必须同步调用本接口**；否则知源的向量仍在，检索、问答、知识点图谱会继续引用该文件（调用方认为已删、知源仍当作有效资料）。
+
+```bash
+# 按文档 id（上传响应或文档列表里的 id）
+curl -X DELETE http://127.0.0.1:8000/v1/kb/groups/1/documents/12 \
+  -H "X-API-Key: zy_xxx"
+
+# 按文件名（GET 列表返回的原始文件名；中文/空格交给 HTTP 客户端做 URL 编码）
+curl -G -X DELETE http://127.0.0.1:8000/v1/kb/groups/1/documents \
+  --data-urlencode "file_name=第二章 讲义.docx" \
+  -H "X-API-Key: zy_xxx"
+```
+
+成功响应：
+
+```json
+{"ok": true, "doc_id": 12, "file_name": "第二章 讲义.docx"}
+```
+
+语义与约定：
+
+- **硬删除**：文档行、块指纹、全部切片向量、上传的原文件一并清除；删除后检索/问答/图谱不再出现该文件；
+- **不可恢复**：恢复 = 重新上传（重新解析/向量化/OCR，耗时与首次入库相同），且会得到新的 `doc_id`；
+- **幂等口径**：重复删除返回 **404**。软删同步重试（包括网络超时后的重试）应把 404 视为「已删除」终态，不要反复重试；
+- **文件名**：只接受文档列表返回的 basename 精确匹配；不接受路径（`../` 等不会匹配任何文档），`+` 需编码为 `%2B`；
+- **可见性边界**：DELETE 返回后新的检索不再命中；删除前已在生成中的回答可能仍引用该文件；
+- **审计**：知源不做软删留痕，删除审计由调用方保留（这正是调用方软删的用途）。
+
 ## 4. Python 调用示例
 
 ```python
@@ -143,7 +175,7 @@ with httpx.Client(base_url=API, headers=KEY, timeout=300) as c:
 | HTTP | 场景 | 建议处理 |
 |---|---|---|
 | 401 | 缺 `X-API-Key` / Key 无效或已吊销 | 检查配置或重新签发 |
-| 404 | 分组/文档不存在或不属于本账号 | 不要重试，先核对 group_id |
+| 404 | 分组/文档不存在、已删除或不属于本账号 | 删除接口的重复删除也是 404——软删同步中视为「已删终态」，不要循环重试 |
 | 409 | 分组重名 | 换名或复用已有分组 |
 | 422 | 参数校验失败（如空问题、top_k 超限） | 修正请求 |
 | **429** | 推理容量已满、排队超时 | 按 `Retry-After` 退避后重试（默认 5 秒） |

@@ -258,3 +258,123 @@ def test_v1_backpressure_returns_429(env, monkeypatch):
     assert r.status_code == 429
     assert r.json()["error"]["code"] == 429
     assert r.headers.get("retry-after") == "5"
+
+
+# ===== 删除（软删同步，M7-3）=====
+
+
+def _doc_id(client, key: str, gid: int, name: str = "讲义.docx") -> int:
+    docs = client.get(f"/v1/kb/groups/{gid}/documents", headers=_key(key)).json()
+    return next(d["id"] for d in docs if d["file_name"] == name)
+
+
+def test_v1_delete_by_id_removes_vector(env):
+    """★ 删除必须真正清向量：删后列表空、检索不命中、重复删除 404。
+
+    为什么断言「删除后 retrieve=0」而不是只断言列表空：检索只读 Chroma，
+    列表空只证明 DB 行删了；向量不删仍会被引用——这正是本接口存在的理由。
+    """
+    c, gid, hk = env["client"], env["group_a"].id, _key(env["key_a"])
+    _upload(c, env["key_a"], gid)
+    before = c.post("/v1/rag/retrieve", json={"query": "学习率过大会怎样", "group_ids": [gid]}, headers=hk).json()
+    assert before["count"] >= 1  # 删除前确实命中，后面的 0 才有意义
+    did = _doc_id(c, env["key_a"], gid)
+
+    r = c.delete(f"/v1/kb/groups/{gid}/documents/{did}", headers=hk)
+    assert r.status_code == 200
+    assert r.json() == {"ok": True, "doc_id": did, "file_name": "讲义.docx"}
+
+    assert c.get(f"/v1/kb/groups/{gid}/documents", headers=hk).json() == []
+    after = c.post("/v1/rag/retrieve", json={"query": "学习率过大会怎样", "group_ids": [gid]}, headers=hk).json()
+    assert after["count"] == 0
+    # 重复删除 → 404（与内部删除/错题删除同一幂等口径）
+    assert c.delete(f"/v1/kb/groups/{gid}/documents/{did}", headers=hk).status_code == 404
+
+
+def test_v1_delete_by_name(env):
+    """按文件名删除（调用方手里通常只有文件名，不一定存了 doc_id）。"""
+    c, gid, hk = env["client"], env["group_a"].id, _key(env["key_a"])
+    _upload(c, env["key_a"], gid, name="第二章讲义.docx")
+    r = c.delete(
+        f"/v1/kb/groups/{gid}/documents",
+        params={"file_name": "第二章讲义.docx"},
+        headers=hk,
+    )
+    assert r.status_code == 200 and r.json()["file_name"] == "第二章讲义.docx"
+    assert c.get(f"/v1/kb/groups/{gid}/documents", headers=hk).json() == []
+
+
+def test_v1_delete_cross_scope_404(env):
+    """跨分组路径 / 跨账号删除一律 404，且文档仍在（防探测 + 防误删）。"""
+    c = env["client"]
+    gid = env["group_a"].id
+    _upload(c, env["key_a"], gid)
+    did = _doc_id(c, env["key_a"], gid)
+
+    # A 的 Key 用 B 的分组路径删自己的文档 → 404（文档不在该组）
+    assert c.delete(
+        f"/v1/kb/groups/{env['group_b'].id}/documents/{did}", headers=_key(env["key_a"])
+    ).status_code == 404
+    # B 的 Key 用 A 的分组路径删 A 的文档 → 404（账号不匹配）
+    assert c.delete(
+        f"/v1/kb/groups/{gid}/documents/{did}", headers=_key(env["key_b"])
+    ).status_code == 404
+    # 两次失败都不许有副作用
+    assert len(c.get(f"/v1/kb/groups/{gid}/documents", headers=_key(env["key_a"])).json()) == 1
+
+
+def test_v1_delete_survives_unlink_failure(env, monkeypatch):
+    """物理文件删不掉（被占用/权限）不影响删除成功：向量+行已删，检索已止血。"""
+    from pathlib import Path
+
+    c, gid, hk = env["client"], env["group_a"].id, _key(env["key_a"])
+    _upload(c, env["key_a"], gid)
+    did = _doc_id(c, env["key_a"], gid)
+    doc = crud.get_document(env["db"], user_id=env["user_a"].id, doc_id=did)
+    file_path = Path(doc.file_path)
+
+    with monkeypatch.context() as m:
+        m.setattr(
+            "pathlib.Path.unlink",
+            lambda self, *a, **k: (_ for _ in ()).throw(PermissionError("locked")),
+        )
+        assert c.delete(f"/v1/kb/groups/{gid}/documents/{did}", headers=hk).status_code == 200
+
+    assert c.get(f"/v1/kb/groups/{gid}/documents", headers=hk).json() == []
+    after = c.post(
+        "/v1/rag/retrieve",
+        json={"query": "学习率过大会怎样", "group_ids": [gid]},
+        headers=hk,
+    ).json()
+    assert after["count"] == 0
+    file_path.unlink(missing_ok=True)  # 清理测试残留文件
+
+
+def test_v1_delete_does_not_touch_capacity_gate(env, monkeypatch):
+    """删除不调模型、不占 /v1 容量闸门：闸门被替换成「一碰就失败」也必须成功。"""
+
+    class _ForbiddenGate:
+        async def acquire(self):
+            raise AssertionError("删除不应进入容量闸门")
+
+        def release(self):
+            pass
+
+    c, gid, hk = env["client"], env["group_a"].id, _key(env["key_a"])
+    _upload(c, env["key_a"], gid)
+    did = _doc_id(c, env["key_a"], gid)
+    monkeypatch.setattr("app.api.v1._v1_gate", _ForbiddenGate())
+    assert c.delete(f"/v1/kb/groups/{gid}/documents/{did}", headers=hk).status_code == 200
+
+
+def test_v1_delete_by_name_rejects_path_traversal(env):
+    """按文件名只做精确匹配、不做路径归一化：../讲义.docx 不得误删 讲义.docx。"""
+    c, gid, hk = env["client"], env["group_a"].id, _key(env["key_a"])
+    _upload(c, env["key_a"], gid)
+    r = c.delete(
+        f"/v1/kb/groups/{gid}/documents",
+        params={"file_name": "../讲义.docx"},
+        headers=hk,
+    )
+    assert r.status_code == 404
+    assert len(c.get(f"/v1/kb/groups/{gid}/documents", headers=hk).json()) == 1

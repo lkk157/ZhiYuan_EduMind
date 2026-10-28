@@ -24,7 +24,7 @@ from app.api.auth import get_current_user
 from app.core.config import PROJECT_ROOT, settings
 from app.core.exceptions import AppError, NotFoundError
 from app.db import crud
-from app.db.models import User, split_empty_pages
+from app.db.models import Document, User, split_empty_pages
 from app.db.session import get_db
 from app.ingest.parsers import SUPPORTED_SUFFIXES
 from app.ingest.pipeline import ingest_file
@@ -247,32 +247,55 @@ async def upload_documents(
     return await ingest_uploads(db, user_id=user.id, group_id=gid, files=file)
 
 
-@router.delete("/documents/{did}")
-def delete_document(
-    did: int,
-    user: User = Depends(get_current_user),
-    db=Depends(get_db),
-):
-    """删除文档，级联清空：DB 行+块指纹 + 该文档全部向量 + 物理文件。
+def delete_document_data(
+    db, *, user_id: int, doc_id: int, group_id: int | None = None
+) -> Document:
+    """文档四方硬删除（/kb 与 /v1 共用）：Chroma 向量 → DB 行/指纹 → 物理文件。
+
+    为什么顺序是「先向量、后 DB、最后文件」：三步跨三种存储、没有事务，
+    中途失败只能留下不一致，那就让不一致的方向朝着安全的一侧：
+    - 先删向量：最坏是列表里残留一行、检索已查不到（不会再引用已删内容）；
+    - 若先删 DB 再删向量：向量成孤儿，检索仍把已删资料当依据——最坏方向。
+    物理文件最后删且失败只记日志：此时「不可被检索/不再列出」的删除语义已成立。
 
     为什么必须先读指纹再删库：向量 id 是 "{document_id}:{chunk_index}"，
-    chunk_index 清单只存在于指纹表里；先把 id 清单取到手，才能把 Chroma 里的块删干净，
-    否则孤儿向量会继续被检索命中（引用出「已不存在的资料」，污染溯源）。
+    chunk_index 清单只存在于指纹表里；删库后就拼不出完整 id 清单，
+    孤儿向量会继续被检索命中（引用出「已不存在的资料」，污染溯源）。
+
+    为什么 group_id 可选：内部端点按 doc_id 直达（归属已按 user_id 校验）；
+    /v1 的 URL 带分组，必须同时校验文档确实在该分组，否则拿别组的 doc_id
+    也能删（跨组越权）。
     """
-    doc = crud.get_document(db, user_id=user.id, doc_id=did)
-    if doc is None:
-        # 非本人/不存在统一 404，防探测（理由同 _require_group）
+    doc = crud.get_document(db, user_id=user_id, doc_id=doc_id)
+    if doc is None or (group_id is not None and doc.group_id != group_id):
+        # 非本人/不存在/不在该分组统一 404，防探测（理由同 _require_group）
         raise NotFoundError("文档不存在")
 
     # 1) 取当前全部块指纹 → 拼成向量 id 清单（此时指纹还在，删库后就拼不出来了）
     fingerprints = crud.list_chunk_fingerprints(db, document_id=doc.id)
     vector_ids = [f"{doc.id}:{fp.chunk_index}" for fp in fingerprints]
     # 2) 删向量（幂等：清单为空/no-op 都安全）
-    _open_store(user.id, doc.group_id).delete(vector_ids)
+    _open_store(user_id, doc.group_id).delete(vector_ids)
     # 3) 删 DB 行（crud 连带删块指纹行，不留孤儿指纹导致下次同名重建误判增量）
-    crud.delete_document(db, user_id=user.id, doc_id=did)
+    crud.delete_document(db, user_id=user_id, doc_id=doc.id)
     # 4) 删物理文件（先判存在：同名重传共用一个落盘路径，已被清理时跳过即可）
     file_path = Path(doc.file_path)
     if file_path.is_file():
-        file_path.unlink()
+        try:
+            file_path.unlink()
+        except OSError:
+            # 文件被占用/权限不足：向量与行已删，删除语义已成立；
+            # 不让清理残留把整个删除请求打成 500（留日志供人工清理）
+            logger.warning("文档已删除但物理文件清理失败: %s", file_path, exc_info=True)
+    return doc
+
+
+@router.delete("/documents/{did}")
+def delete_document(
+    did: int,
+    user: User = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """删除文档：鉴权后交给 delete_document_data（与 /v1 共用四方清理）。"""
+    delete_document_data(db, user_id=user.id, doc_id=did)
     return {"ok": True}

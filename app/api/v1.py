@@ -24,13 +24,13 @@ import json
 import logging
 from typing import AsyncIterator
 
-from fastapi import APIRouter, Depends, File, Header, UploadFile
+from fastapi import APIRouter, Depends, File, Header, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent.graph import run_agent
 from app.api.chat import prepare_context, resolve_group_ids
-from app.api.kb import ingest_uploads
+from app.api.kb import delete_document_data, ingest_uploads
 from app.core.config import settings
 from app.core.exceptions import AuthError, NotFoundError, TooManyRequestsError
 from app.core.security import hash_api_key
@@ -196,6 +196,43 @@ async def upload_documents(
     return await _run_with_gate(
         lambda: ingest_uploads(db, user_id=user.id, group_id=gid, files=file)
     )
+
+
+@router.delete("/kb/groups/{gid}/documents/{did}")
+def delete_document_by_id(
+    gid: int,
+    did: int,
+    user: User = Depends(get_current_app_user),
+    db=Depends(get_db),
+):
+    """按文档 id 删除（调用方软删时的同步入口）。
+
+    与内部前端共用 delete_document_data：四方清理（向量→行/指纹→文件）一次不落。
+    删除不调模型、毫秒级，因此不进容量闸门。
+    """
+    doc = delete_document_data(db, user_id=user.id, doc_id=did, group_id=gid)
+    return {"ok": True, "doc_id": doc.id, "file_name": doc.file_name}
+
+
+@router.delete("/kb/groups/{gid}/documents")
+def delete_document_by_name(
+    gid: int,
+    file_name: str = Query(..., min_length=1, max_length=255, description="文档文件名"),
+    user: User = Depends(get_current_app_user),
+    db=Depends(get_db),
+):
+    """按文件名删除（调用方通常以自己系统里的文件名为标识）。
+
+    为什么提供按名入口：调用方软删时手里是「文件名」，不一定保存了知源的 doc_id；
+    没有它就只能先拉列表匹配，多一次往返。归属校验仍走 (user_id, group_id, file_name)。
+    """
+    doc = crud.get_document_by_name(
+        db, user_id=user.id, group_id=gid, file_name=file_name
+    )
+    if doc is None:
+        raise NotFoundError("文档不存在")
+    deleted = delete_document_data(db, user_id=user.id, doc_id=doc.id, group_id=gid)
+    return {"ok": True, "doc_id": deleted.id, "file_name": deleted.file_name}
 
 
 # ===== RAG 核心能力 =====

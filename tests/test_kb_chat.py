@@ -472,3 +472,21 @@ def test_ask_injects_memory_background(env, monkeypatch):
     assert "学情背景" in system
     assert "学生不熟单链表插入" in system
     assert "禁止在回答中复述" in system  # 护栏：不许尬聊复述
+
+
+# ===== M7-3 内部删除回归（删除逻辑抽成共享函数后行为不变）=====
+
+
+def test_delete_document_success_removes_from_list(env):
+    """内部端点删除成功：文档从列表消失、重复删除 404（越权 404 见上方用例）。"""
+    c = env["client"]
+    tok = _auth(env["token_a"])
+    gid = c.post("/kb/groups", json={"name": "删除回归"}, headers=tok).json()["id"]
+    did = c.post(
+        f"/kb/groups/{gid}/documents",
+        files={"file": ("讲义.docx", _docx_bytes([DOC_TEXT]))},
+        headers=tok,
+    ).json()["results"][0]["doc_id"]
+    assert c.delete(f"/kb/documents/{did}", headers=tok).status_code == 200
+    assert c.get(f"/kb/groups/{gid}/documents", headers=tok).json() == []
+    assert c.delete(f"/kb/documents/{did}", headers=tok).status_code == 404
