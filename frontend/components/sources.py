@@ -50,4 +50,4 @@ def render_hit_badge(hit: bool) -> None:
     if hit:
         st.caption(":material/check_circle: 已命中知识库")
     else:
-        st.info("知识库中未找到相关内容——系统不会编造答案。可换一种问法，或先上传相关课件。")
+        st.info("知识库中未找到相关内容。可换一种问法，或先上传相关课件。")

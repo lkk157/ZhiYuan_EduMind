@@ -108,7 +108,7 @@ st.subheader("上传课件")
 # 上限数字与 .env 的 MAX_UPLOAD_FILES / MAX_UPLOAD_TOTAL_MB 对齐（服务端为准，超限会收到 400 人话提示）
 st.caption(
     "支持 PDF / Word / PPT / 图片（png、jpg），可多选——单批最多 5 个、总大小不超过 200MB。"
-    "同名重传 = 增量更新（只重算变化块）；含扫描页、图表或图片的文档会经 OCR 识别，耗时略长。"
+    # "同名重传 = 增量更新（只重算变化块）；含扫描页、图表或图片的文档会经 OCR 识别，耗时略长。"
 )
 with st.form("upload_form"):
     up = st.file_uploader(

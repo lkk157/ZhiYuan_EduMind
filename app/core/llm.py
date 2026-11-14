@@ -197,7 +197,7 @@ class OllamaGateway:
             data = await self._post_json(
                 "/api/embed",
                 {"model": settings.embed_model, "input": batch},
-                timeout=60.0,
+                timeout=300.0,
             )
             return list(data.get("embeddings") or [])
         except UpstreamError:
@@ -207,7 +207,7 @@ class OllamaGateway:
                 data = await self._post_json(
                     "/api/embeddings",
                     {"model": settings.embed_model, "prompt": text},
-                    timeout=60.0,
+                    timeout=300.0,
                 )
                 vectors.append(list(data.get("embedding") or []))
             return vectors
@@ -222,7 +222,7 @@ class OllamaGateway:
             await self._post_json(
                 "/api/generate",
                 {"model": model, "prompt": "", "stream": False, "keep_alive": 0},
-                timeout=60.0,
+                timeout=120.0,
             )
 
     async def active_models(self) -> list[str]:
